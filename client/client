@@ -1,0 +1,172 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#pragma comment(lib, "Ws2_32.lib")
+#include <SFML/Graphics.hpp>
+#include <iostream>
+#include <map>
+#include <string>
+#include <deque>
+#include <numeric>
+#include <cmath>
+using namespace std;
+
+// Tracks latency (avg RTT), jitter (RTT variance), and packet loss
+struct NetStats {
+    deque<float> latencySamples;
+    ULONGLONG    lastPingTime = 0;
+    bool         waitingPong  = false;
+    int          sent         = 0;
+    int          received     = 0;
+
+    // Average of last 20 RTT samples in ms
+    float latency() const {
+        if (latencySamples.empty()) return 0.f;
+        return accumulate(latencySamples.begin(), latencySamples.end(), 0.f)
+               / latencySamples.size();
+    }
+
+    // Standard deviation of RTT samples
+    float jitter() const {
+        if (latencySamples.size() < 2) return 0.f;
+        float mean = latency();
+        float var  = 0.f;
+        for (float s : latencySamples) var += (s - mean) * (s - mean);
+        return sqrtf(var / latencySamples.size());
+    }
+
+    // Percentage of sent packets that never got a reply
+    float packetLoss() const {
+        if (sent == 0) return 0.f;
+        return 100.f * (1.f - (float)received / sent);
+    }
+
+    // Add new sample, drop oldest if over 20
+    void recordSample(float ms) {
+        latencySamples.push_back(ms);
+        if (latencySamples.size() > 20)
+            latencySamples.pop_front();
+    }
+};
+
+int main() {
+    // Init Winsock and create a UDP socket
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2,2), &wsa);
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+
+    // Point socket at the server
+    sockaddr_in serverAddr{};
+    serverAddr.sin_family      = AF_INET;
+    serverAddr.sin_port        = htons(8080);
+    serverAddr.sin_addr.s_addr = inet_addr("192.168.137.90");
+
+    // Non-blocking so recvfrom never stalls the game loop
+    u_long mode = 1;
+    ioctlsocket(sock, FIONBIO, &mode);
+
+    float x = 100, y = 100;
+    int myToken = -1;
+
+    // Send JOIN and wait for server to reply with our token
+    string joinMsg = "JOIN:player";
+    sendto(sock, joinMsg.c_str(), joinMsg.size(), 0,
+           (sockaddr*)&serverAddr, sizeof(serverAddr));
+    char buffer[1024];
+    while (myToken == -1) {
+        int n = recvfrom(sock, buffer, sizeof(buffer), 0, NULL, NULL);
+        if (n > 0) { buffer[n] = '\0'; sscanf(buffer, "TOKEN:%d", &myToken); }
+        Sleep(10);
+    }
+    cout << "Got token: " << myToken << endl;
+
+    map<int, pair<float, float>> players;
+
+    sf::RenderWindow window(sf::VideoMode({800, 600}), "Multiplayer Game");
+    window.setFramerateLimit(60);
+
+    // Load font for stats overlay
+    sf::Font font;
+    if (!font.openFromFile("C:/Windows/Fonts/arial.ttf"))
+        if (!font.openFromFile("C:/Windows/Fonts/consola.ttf"))
+            if (!font.openFromFile("C:/Windows/Fonts/cour.ttf"))
+                cerr << "[WARN] No font found, stats text won't show\n";
+
+    sf::Text statsText(font, "", 14);
+    statsText.setFillColor(sf::Color::Green);
+    statsText.setPosition({8.f, 8.f});
+
+    float speed = 2.0f;
+    NetStats net;
+    ULONGLONG pingInterval = 500;
+
+    while (window.isOpen()) {
+        // Close on window X button
+        while (auto event = window.pollEvent())
+            if (event->is<sf::Event::Closed>()) window.close();
+
+        // WASD movement
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::W)) y -= speed;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::S)) y += speed;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::A)) x -= speed;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::D)) x += speed;
+
+        // Send our position to server every frame
+        string msg = "TOKEN:" + to_string(myToken) + "|" + to_string(x) + "," + to_string(y);
+        sendto(sock, msg.c_str(), msg.size(), 0, (sockaddr*)&serverAddr, sizeof(serverAddr));
+        net.sent++;
+
+        // Send PING every 500ms to measure RTT
+        ULONGLONG now = GetTickCount64();
+        if (!net.waitingPong && now - net.lastPingTime >= pingInterval) {
+            string ping = "PING:" + to_string(myToken);
+            sendto(sock, ping.c_str(), ping.size(), 0, (sockaddr*)&serverAddr, sizeof(serverAddr));
+            net.lastPingTime = now;
+            net.waitingPong  = true;
+        }
+
+        // Receive all queued packets from server
+        int n;
+        while ((n = recvfrom(sock, buffer, sizeof(buffer), 0, NULL, NULL)) > 0) {
+            buffer[n] = '\0';
+
+            // PONG -> record RTT, do NOT count toward packet loss
+            if (strncmp(buffer, "PONG:", 5) == 0) {
+                net.recordSample((float)(GetTickCount64() - net.lastPingTime));
+                net.waitingPong = false;
+                continue;
+            }
+
+            // Position update -> count for loss, store in players map
+            net.received++;
+            int token; float rx, ry;
+            if (sscanf(buffer, "TOKEN:%d|%f,%f", &token, &rx, &ry) == 3)
+                players[token] = {rx, ry};
+        }
+
+        // Use local position for self (no round-trip lag on own player)
+        players[myToken] = {x, y};
+
+        // Update stats overlay text
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Latency : %.1f ms\nJitter  : %.1f ms\nPkt Loss: %.1f %%",
+                 net.latency(), net.jitter(), net.packetLoss());
+        statsText.setString(buf);
+
+        // Draw players — blue = self, red = others
+        window.clear();
+        for (auto &p : players) {
+            sf::CircleShape shape(10.f);
+            shape.setFillColor(p.first == myToken ? sf::Color::Blue : sf::Color::Red);
+            shape.setPosition({p.second.first, p.second.second});
+            window.draw(shape);
+        }
+        window.draw(statsText);
+        window.display();
+    }
+
+    closesocket(sock);
+    WSACleanup();
+    return 0;
+}
