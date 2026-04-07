@@ -1,0 +1,122 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#pragma comment(lib, "Ws2_32.lib")
+
+#include <iostream>
+#include <map>
+#include <string>
+
+using namespace std;
+
+// 🔹 Structure to store each client
+struct Client {
+    sockaddr_in addr;   // client network address
+    float x = 0, y = 0; // position
+    int token;          // unique ID
+};
+
+// 🔹 token → client data
+map<int, Client> clients;
+
+// 🔹 "ip:port" → token mapping (to identify same client)
+map<string, int> addrToToken;
+
+// 🔹 Convert address to string key
+string getAddrKey(sockaddr_in &a) {
+    return to_string(a.sin_addr.s_addr) + ":" + to_string(a.sin_port);
+}
+
+int main() {
+    // 🔹 Initialize Winsock
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2,2), &wsa);
+
+    // 🔹 Create UDP socket
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+
+    // 🔹 Bind server to port 8080
+    sockaddr_in serverAddr{};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(8080);
+    serverAddr.sin_addr.s_addr = INADDR_ANY;
+
+    bind(sock, (sockaddr*)&serverAddr, sizeof(serverAddr));
+
+    cout << "[SERVER] Running on port 8080\n";
+
+    char buffer[1024];
+    int nextToken = 1;
+
+    while (true) {
+        sockaddr_in clientAddr;
+        int len = sizeof(clientAddr);
+
+        // 🔹 Receive data from any client
+        int bytes = recvfrom(sock, buffer, sizeof(buffer)-1, 0,
+                             (sockaddr*)&clientAddr, &len);
+
+        if (bytes <= 0) continue;
+        buffer[bytes] = '\0';
+
+        string key = getAddrKey(clientAddr);
+
+        // 🔥 HANDLE JOIN REQUEST
+        if (strncmp(buffer, "JOIN:", 5) == 0) {
+
+            // New client joins
+            if (!addrToToken.count(key)) {
+                int token = nextToken++;
+                addrToToken[key] = token;
+
+                Client c;
+                c.addr = clientAddr;
+                c.token = token;
+                clients[token] = c;
+
+                cout << "[JOIN] token=" << token << endl;
+            }
+
+            // Send token back
+            int token = addrToToken[key];
+            string reply = "TOKEN:" + to_string(token);
+
+            sendto(sock, reply.c_str(), reply.size(), 0,
+                   (sockaddr*)&clientAddr, len);
+        }
+
+        // 🔥 HANDLE POSITION UPDATE
+        else if (strncmp(buffer, "TOKEN:", 6) == 0) {
+
+            int token;
+            float x, y;
+
+            // Parse message
+            sscanf(buffer, "TOKEN:%d|%f,%f", &token, &x, &y);
+
+            if (!clients.count(token)) continue;
+
+            // Update position
+            clients[token].x = x;
+            clients[token].y = y;
+
+            cout << "[UPDATE] token=" << token
+                 << " pos=(" << x << "," << y << ")\n";
+
+            // 🔥 BROADCAST ALL PLAYERS TO ALL CLIENTS (FIXED)
+            for (auto &target : clients) {
+                sockaddr_in addr = target.second.addr;
+
+                for (auto &c : clients) {
+                    string msg = "TOKEN:" + to_string(c.first) + "|"
+                               + to_string(c.second.x) + ","
+                               + to_string(c.second.y);
+
+                    sendto(sock, msg.c_str(), msg.size(), 0,
+                           (sockaddr*)&addr, sizeof(addr));
+                }
+            }
+        }
+    }
+}
